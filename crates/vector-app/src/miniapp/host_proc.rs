@@ -62,6 +62,9 @@ fn launch(programs: bool) -> Result<Host, String> {
     let mut cmd = Command::new(&helper);
     if programs {
         cmd.env("GDK_BACKEND", "x11"); // i18n-exempt: environment value
+        // The frame handed to the helper is in device pixels; an inherited
+        // GDK_SCALE would double the popup's position and size.
+        cmd.env("GDK_SCALE", "1"); // i18n-exempt: environment value
     }
     let mut child = cmd
         .stdin(Stdio::piped())
