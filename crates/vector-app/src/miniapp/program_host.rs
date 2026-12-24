@@ -134,10 +134,11 @@ pub fn place(label: &str, xid: u32, frame: [i32; 4], front: bool, under: u32, se
         let Some(prog) = p.get_mut(label) else { return };
         prog.xid = xid;
         prog.layer.set_native(xid == 0);
+        prog.layer.set_front(front);
         let [x, y, w, h] = frame;
         prog.window.move_(x, y);
         prog.window.resize(w.max(1), h.max(1));
-        if front {
+        if front && (prog.layer.is_open() || prog.layer.has_ink() || !prog.layer.is_sized()) {
             prog.window.show();
             restack(&prog.window, under);
         } else {

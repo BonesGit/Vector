@@ -41,6 +41,13 @@ pub struct Layer {
     top: RefCell<Option<gtk::Window>>,
     /// The game below is on Wayland itself: keys come through a window of their own (`sink`).
     native: Cell<bool>,
+    /// The game is in front: the popup is only worth mapping then.
+    front: Cell<bool>,
+    /// The last frame had something painted in it.
+    inked: Cell<bool>,
+    /// The area has reported a size once: before that, the popup must stay
+    /// mapped or no size (and so no frame) ever arrives.
+    sized: Cell<bool>,
     sink: RefCell<Option<gtk::Window>>,
     send: fn(&FromHost, &[u8]),
 }
@@ -77,6 +84,9 @@ pub fn attach(label: &str, holder: &gtk::Overlay, web: &gtk::Widget, window: &gt
         snapping: Rc::new(Cell::new(false)),
         top: RefCell::new(None),
         native: Cell::new(false),
+        front: Cell::new(false),
+        inked: Cell::new(false),
+        sized: Cell::new(false),
         sink: RefCell::new(None),
         send,
     });
@@ -108,6 +118,7 @@ pub fn attach(label: &str, holder: &gtk::Overlay, web: &gtk::Widget, window: &gt
     {
         let l = layer.clone();
         area.connect_size_allocate(move |a, alloc| {
+            l.sized.set(true);
             let s = a.scale_factor().max(1);
             let size = ((alloc.width() * s) as f32, (alloc.height() * s) as f32);
             send(&FromHost::OverlaySize { label: l.label.clone(), size, scale: s as f32 }, &[]);
@@ -216,6 +227,22 @@ impl Layer {
         if !native {
             self.drop_sink();
         }
+    }
+
+    pub fn set_front(&self, front: bool) {
+        self.front.set(front);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open.get()
+    }
+
+    pub fn has_ink(&self) -> bool {
+        self.inked.get()
+    }
+
+    pub fn is_sized(&self) -> bool {
+        self.sized.get()
     }
 
     /// The native game below lost the keyboard: an open overlay shuts, and lets its grab go.
@@ -352,6 +379,16 @@ impl Layer {
             f.ink = ink;
             f.surface.mark_dirty();
         }
+        self.inked.set(ink[2] > 0 && ink[3] > 0);
+        // A mapped popup over a game changes how it renders, so it stays
+        // mapped only while it has something to show: open, or HUD ink.
+        if let Some(top) = self.top.borrow().as_ref() {
+            if self.front.get() && (self.open.get() || self.inked.get() || !self.sized.get()) {
+                top.show();
+            } else {
+                top.hide();
+            }
+        }
         self.owed.set(true);
         let s = self.area.scale_factor().max(1) as u32;
         if self.area.is_drawable() {
@@ -386,7 +423,12 @@ impl Layer {
             let s = self.area.scale_factor().max(1);
             let logical: Vec<[i32; 4]> = regions.iter().map(|r| [r[0] / s, r[1] / s, r[2] / s + 1, r[3] / s + 1]).collect();
             self.shape(&logical);
-            self.web.grab_focus();
+            // A program overlay's base widget is a dummy: grabbing focus on it
+            // takes the game's keyboard away, and it renders unfocused. Only a
+            // Mini App's WebView wants the focus back when the layer closes.
+            if self.top.borrow().is_none() {
+                self.web.grab_focus();
+            }
         }
     }
 
