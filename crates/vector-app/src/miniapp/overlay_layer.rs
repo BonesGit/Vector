@@ -53,6 +53,11 @@ pub struct Layer {
     under: Cell<u32>,
     /// Restack when the popup goes from hidden to shown: `(window, under)`.
     on_show: Cell<Option<fn(&gtk::Window, u32)>>,
+    /// Hints and toasts. Not the fullscreen popup, so a chip does not cover the game.
+    chip: RefCell<Option<gtk::Window>>,
+    chip_area: RefCell<Option<gtk::DrawingArea>>,
+    /// Where the chip was placed: the solid part of the ink, not its shadow.
+    chip_box: Cell<[u32; 4]>,
     sink: RefCell<Option<gtk::Window>>,
     send: fn(&FromHost, &[u8]),
 }
@@ -94,6 +99,9 @@ pub fn attach(label: &str, holder: &gtk::Overlay, web: &gtk::Widget, window: &gt
         sized: Cell::new(false),
         under: Cell::new(0),
         on_show: Cell::new(None),
+        chip: RefCell::new(None),
+        chip_area: RefCell::new(None),
+        chip_box: Cell::new([0; 4]),
         sink: RefCell::new(None),
         send,
     });
@@ -217,6 +225,72 @@ pub fn attach(label: &str, holder: &gtk::Overlay, web: &gtk::Widget, window: &gt
     layer
 }
 
+/// The card, not its shadow. Glass drops a 70px blur; the card fill is nearly opaque, and the
+/// shadow — including the bit that sits in a rounded corner — stays fainter than this.
+const CARD_ALPHA: u8 = 200;
+
+/// The card, not its shadow. Counting the fringe made the chip a rectangle bigger than the toast.
+fn solid_box(frame: &Frame) -> [u32; 4] {
+    let [x0, y0, w, h] = frame.ink;
+    let (fw, fh) = (frame.size.0 as usize, frame.size.1 as usize);
+    let stride = fw * 4;
+    let bytes = frame._map.as_ref();
+    if w == 0 || h == 0 || bytes.len() < fh * stride {
+        return [0; 4];
+    }
+    let (x0, y0, w, h) = (x0 as usize, y0 as usize, w as usize, h as usize);
+    let mut top = None;
+    let mut bottom = 0;
+    let mut left = w;
+    let mut right = 0;
+    for row in 0..h {
+        let y = y0 + row;
+        if y >= fh {
+            break;
+        }
+        let x_end = x0 + w;
+        if x0 >= fw || x_end > fw {
+            return frame.ink;
+        }
+        let start = y * stride + x0 * 4;
+        for (col, px) in bytes[start..start + w * 4].chunks_exact(4).enumerate() {
+            if px[3] >= CARD_ALPHA {
+                if top.is_none() {
+                    top = Some(row);
+                }
+                bottom = row;
+                left = left.min(col);
+                right = right.max(col + 1);
+            }
+        }
+    }
+    let Some(top) = top else { return [0; 4] };
+    [(x0 + left) as u32, (y0 + top) as u32, (right - left) as u32, (bottom + 1 - top) as u32]
+}
+
+/// The card's pixels only. A rounded corner leaves the shadow in the rectangle's wedges; those
+/// are left clear so the chip does not paint them.
+fn chip_card(frame: &Frame, at: [u32; 4]) -> Option<Vec<u8>> {
+    let [x, y, w, h] = at;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let stride = frame.size.0 as usize * 4;
+    let bytes = frame._map.as_ref();
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    for row in 0..h as usize {
+        let src = (y as usize + row) * stride + x as usize * 4;
+        let line = bytes.get(src..src + w as usize * 4)?;
+        let dst = row * w as usize * 4;
+        for (s, d) in line.chunks_exact(4).zip(out[dst..dst + w as usize * 4].chunks_exact_mut(4)) {
+            if s[3] >= CARD_ALPHA {
+                d.copy_from_slice(s);
+            }
+        }
+    }
+    Some(out)
+}
+
 impl Layer {
     /// Whether `e` was one of the overlay's keys, now passed to the app.
     fn hotkey(&self, e: &gdk::EventKey) -> bool {
@@ -249,16 +323,60 @@ impl Layer {
         self.on_show.set(Some(f));
     }
 
-    pub fn is_open(&self) -> bool {
-        self.open.get()
+    /// Fullscreen popup while the overlay is open. The chip, sized to the ink, while it is
+    /// closed and a hint or toast is painted. Never both: a fullscreen window is what blurs the game.
+    pub fn sync_popups(&self, restack_shown: bool) {
+        let show_top = self.front.get() && (self.open.get() || !self.sized.get());
+        let show_chip = self.front.get() && self.sized.get() && !self.open.get() && self.inked.get();
+        if let Some(top) = self.top.borrow().clone() {
+            self.map_window(&top, show_top, restack_shown);
+        }
+        if show_chip {
+            self.seat_chip(restack_shown);
+        } else if let Some(chip) = self.chip.borrow().clone() {
+            chip.hide();
+        }
     }
 
-    pub fn has_ink(&self) -> bool {
-        self.inked.get()
+    fn map_window(&self, window: &gtk::Window, show: bool, restack_shown: bool) {
+        if !show {
+            window.hide();
+            return;
+        }
+        let rising = !window.is_visible();
+        window.show();
+        if rising || restack_shown {
+            if let Some(restack) = self.on_show.get() {
+                restack(window, self.under.get());
+            }
+        }
     }
 
-    pub fn is_sized(&self) -> bool {
-        self.sized.get()
+    /// The chip sits on the solid card. The glass shadow (a 70px blur) is faint alpha
+    /// well outside the card; counting it would make the window a blur box around the toast.
+    fn seat_chip(&self, restack_shown: bool) {
+        let chip = self.chip.borrow().clone();
+        let top = self.top.borrow().clone();
+        let (Some(chip), Some(top)) = (chip, top) else { return };
+        let ink = self.frame.borrow().as_ref().map(solid_box);
+        let Some([x, y, w, h]) = ink.filter(|i| i[2] > 0 && i[3] > 0) else {
+            self.chip_box.set([0; 4]);
+            chip.hide();
+            return;
+        };
+        self.chip_box.set([x, y, w, h]);
+        let (x0, y0) = top.position();
+        let s = top.scale_factor().max(1);
+        chip.move_(x0 + x as i32 / s, y0 + y as i32 / s);
+        chip.resize((w as i32 / s).max(1), (h as i32 / s).max(1));
+        self.map_window(&chip, true, restack_shown);
+        // Clicks belong to the game. The chip is only painted.
+        let empty = cairo::Region::create();
+        chip.input_shape_combine_region(Some(&empty));
+        if let Some(area) = self.chip_area.borrow().as_ref() {
+            area.input_shape_combine_region(Some(&cairo::Region::create()));
+            area.queue_draw();
+        }
     }
 
     /// The native game below lost the keyboard: an open overlay shuts, and lets its grab go.
@@ -355,6 +473,46 @@ impl Layer {
         window.connect_realize(move |_| l.shape(&[]));
     }
 
+    /// The window hints and toasts are drawn in, separate from the fullscreen overlay.
+    pub fn set_chip(self: &Rc<Self>, window: &gtk::Window) {
+        window.set_type_hint(gdk::WindowTypeHint::Notification);
+        window.set_accept_focus(false);
+        window.set_focus_on_map(false);
+        let area = gtk::DrawingArea::new();
+        area.set_hexpand(true);
+        area.set_vexpand(true);
+        area.set_app_paintable(true);
+        window.add(&area);
+        let l = self.clone();
+        area.connect_draw(move |a, cr| {
+            if let Some(f) = l.frame.borrow().as_ref().filter(|f| f.ink[2] > 0 && f.ink[3] > 0) {
+                let at = l.chip_box.get();
+                if let Some(pixels) = chip_card(f, at) {
+                    let [_, _, w, h] = at;
+                    // SAFETY: `surface` is dropped before `pixels`.
+                    if let Ok(surface) = unsafe { cairo::ImageSurface::create_for_data_unsafe(pixels.as_ptr() as *mut u8, cairo::Format::ARgb32, w as i32, h as i32, (w * 4) as i32) } {
+                        let k = 1. / f64::from(a.scale_factor().max(1));
+                        let _ = cr.save();
+                        cr.scale(k, k);
+                        // Source, not Over: a rounded corner's wedges are clear pixels, and Over
+                        // would leave the window's black background showing there.
+                        cr.set_operator(cairo::Operator::Source);
+                        let _ = cr.set_source_surface(&surface, 0., 0.);
+                        let _ = cr.paint();
+                        let _ = cr.restore();
+                    }
+                }
+            }
+            if l.owed.replace(false) {
+                (l.send)(&FromHost::OverlayShown { label: l.label.clone() }, &[]);
+            }
+            glib::Propagation::Stop
+        });
+        area.show();
+        *self.chip.borrow_mut() = Some(window.clone());
+        *self.chip_area.borrow_mut() = Some(area);
+    }
+
     pub fn keys(&self) -> Vec<(String, u8)> {
         self.keys.borrow().clone()
     }
@@ -400,28 +558,17 @@ impl Layer {
             f.surface.mark_dirty();
         }
         self.inked.set(ink[2] > 0 && ink[3] > 0);
-        // A mapped popup over a game changes how it renders, so it stays
-        // mapped only while it has something to show: open, or HUD ink.
-        // `show` raises an override-redirect window; `place` is not called for
-        // this, so the hidden-to-shown edge restacks under the last `under`.
-        let top = self.top.borrow().clone();
-        if let Some(top) = top {
-            if self.front.get() && (self.open.get() || self.inked.get() || !self.sized.get()) {
-                let rising = !top.is_visible();
-                top.show();
-                if rising {
-                    if let Some(restack) = self.on_show.get() {
-                        restack(&top, self.under.get());
-                    }
-                }
-            } else {
-                top.hide();
-            }
-        }
+        // Set before the popups draw: a chip's draw is what says this frame showed.
         self.owed.set(true);
+        self.sync_popups(false);
         let s = self.area.scale_factor().max(1) as u32;
+        let chip_up = self.chip_area.borrow().as_ref().is_some_and(|a| a.is_drawable());
         if self.area.is_drawable() {
             self.area.queue_draw_area((damage[0] / s) as i32, (damage[1] / s) as i32, damage[2].div_ceil(s) as i32 + 1, damage[3].div_ceil(s) as i32 + 1);
+        } else if chip_up {
+            if let Some(a) = self.chip_area.borrow().as_ref() {
+                a.queue_draw();
+            }
         } else if self.owed.replace(false) {
             send(&FromHost::OverlayShown { label: self.label.clone() }, &[]);
         }
@@ -431,6 +578,8 @@ impl Layer {
     /// game has the keyboard back.
     pub fn input(self: &Rc<Self>, open: bool, regions: &[[i32; 4]]) {
         self.open.set(open);
+        // Map the fullscreen popup before grabbing its keys, and the chip once it closes.
+        self.sync_popups(false);
         if open {
             // No shape = the whole area, at whatever size the window grows to.
             self.area.input_shape_combine_region(None);

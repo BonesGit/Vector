@@ -101,23 +101,29 @@ thread_local! {
 /// The program whose keys are held, and its keys.
 static FRONT: Mutex<Option<(String, Vec<(String, u8)>)>> = Mutex::new(None);
 
+/// An override-redirect popup: no decoration, a transparent clear, and the screen's rgba visual.
+fn popup() -> gtk::Window {
+    let window = gtk::Window::new(gtk::WindowType::Popup);
+    window.set_app_paintable(true);
+    window.set_decorated(false);
+    window.set_skip_taskbar_hint(true);
+    if let Some(v) = WidgetExt::screen(&window).and_then(|s| s.rgba_visual()) {
+        window.set_visual(Some(&v));
+    }
+    window.connect_draw(|_, cr| {
+        cr.set_operator(cairo::Operator::Source);
+        cr.set_source_rgba(0., 0., 0., 0.);
+        let _ = cr.paint();
+        glib::Propagation::Proceed
+    });
+    window
+}
+
 /// Places `label`'s overlay over window `xid`, making it on first sight.
 pub fn place(label: &str, xid: u32, frame: [i32; 4], front: bool, under: u32, send: fn(&FromHost, &[u8])) {
     let made = PROGRAMS.with(|p| p.borrow().contains_key(label));
     if !made {
-        let window = gtk::Window::new(gtk::WindowType::Popup);
-        window.set_app_paintable(true);
-        window.set_decorated(false);
-        window.set_skip_taskbar_hint(true);
-        if let Some(v) = WidgetExt::screen(&window).and_then(|s| s.rgba_visual()) {
-            window.set_visual(Some(&v));
-        }
-        window.connect_draw(|_, cr| {
-            cr.set_operator(cairo::Operator::Source);
-            cr.set_source_rgba(0., 0., 0., 0.);
-            let _ = cr.paint();
-            glib::Propagation::Proceed
-        });
+        let window = popup();
         let holder = gtk::Overlay::new();
         let under = gtk::DrawingArea::new();
         under.set_can_focus(true);
@@ -125,7 +131,8 @@ pub fn place(label: &str, xid: u32, frame: [i32; 4], front: bool, under: u32, se
         window.add(&holder);
         let layer = overlay_layer::attach(label, &holder, under.upcast_ref(), &window, send);
         layer.set_top(&window);
-        // A later frame may show this popup without `place` running again.
+        // Hints and toasts. A later frame may show either popup without `place` running again.
+        layer.set_chip(&popup());
         layer.set_on_show(restack);
         holder.show_all();
         let native = Arc::new(NativeWindow { label: label.to_string(), cast: Mutex::new(None), token: Mutex::new(None), refused: AtomicBool::new(false), send });
@@ -141,13 +148,11 @@ pub fn place(label: &str, xid: u32, frame: [i32; 4], front: bool, under: u32, se
         let [x, y, w, h] = frame;
         prog.window.move_(x, y);
         prog.window.resize(w.max(1), h.max(1));
-        if front && (prog.layer.is_open() || prog.layer.has_ink() || !prog.layer.is_sized()) {
-            prog.window.show();
-            restack(&prog.window, under);
-        } else {
-            prog.window.hide();
+        if !front {
             prog.layer.lost_front();
         }
+        // `under` changed, or the game moved: restack whatever is already up, and move the chip.
+        prog.layer.sync_popups(true);
     });
     hold_keys(label, front);
 }
