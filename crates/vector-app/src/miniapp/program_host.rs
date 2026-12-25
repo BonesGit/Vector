@@ -125,6 +125,8 @@ pub fn place(label: &str, xid: u32, frame: [i32; 4], front: bool, under: u32, se
         window.add(&holder);
         let layer = overlay_layer::attach(label, &holder, under.upcast_ref(), &window, send);
         layer.set_top(&window);
+        // A later frame may show this popup without `place` running again.
+        layer.set_on_show(restack);
         holder.show_all();
         let native = Arc::new(NativeWindow { label: label.to_string(), cast: Mutex::new(None), token: Mutex::new(None), refused: AtomicBool::new(false), send });
         PROGRAMS.with(|p| p.borrow_mut().insert(label.to_string(), Program { window, layer, xid, replay: None, native }));
@@ -135,6 +137,7 @@ pub fn place(label: &str, xid: u32, frame: [i32; 4], front: bool, under: u32, se
         prog.xid = xid;
         prog.layer.set_native(xid == 0);
         prog.layer.set_front(front);
+        prog.layer.set_under(under);
         let [x, y, w, h] = frame;
         prog.window.move_(x, y);
         prog.window.resize(w.max(1), h.max(1));

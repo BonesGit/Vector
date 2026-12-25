@@ -48,6 +48,11 @@ pub struct Layer {
     /// The area has reported a size once: before that, the popup must stay
     /// mapped or no size (and so no frame) ever arrives.
     sized: Cell<bool>,
+    /// The lowest other window over the game. A show that `place` did not do
+    /// stacks under it; otherwise the popup covers whatever should stay above.
+    under: Cell<u32>,
+    /// Restack when the popup goes from hidden to shown: `(window, under)`.
+    on_show: Cell<Option<fn(&gtk::Window, u32)>>,
     sink: RefCell<Option<gtk::Window>>,
     send: fn(&FromHost, &[u8]),
 }
@@ -87,6 +92,8 @@ pub fn attach(label: &str, holder: &gtk::Overlay, web: &gtk::Widget, window: &gt
         front: Cell::new(false),
         inked: Cell::new(false),
         sized: Cell::new(false),
+        under: Cell::new(0),
+        on_show: Cell::new(None),
         sink: RefCell::new(None),
         send,
     });
@@ -233,6 +240,15 @@ impl Layer {
         self.front.set(front);
     }
 
+    pub fn set_under(&self, under: u32) {
+        self.under.set(under);
+    }
+
+    /// `f` runs when a hidden program popup is shown again, so the host can restack it.
+    pub fn set_on_show(&self, f: fn(&gtk::Window, u32)) {
+        self.on_show.set(Some(f));
+    }
+
     pub fn is_open(&self) -> bool {
         self.open.get()
     }
@@ -329,7 +345,11 @@ impl Layer {
     /// The overlay stands in `window` of its own: input passes through it to the game below.
     pub fn set_top(self: &Rc<Self>, window: &gtk::Window) {
         // A window over all others that may take focus is given it as it shows, by some.
+        // This popup is unmapped whenever it has nothing to draw, so mapping it again must
+        // not take the game's keyboard. Keys are grabbed only while the overlay is open.
         window.set_type_hint(gdk::WindowTypeHint::Notification);
+        window.set_accept_focus(false);
+        window.set_focus_on_map(false);
         *self.top.borrow_mut() = Some(window.clone());
         let l = self.clone();
         window.connect_realize(move |_| l.shape(&[]));
@@ -382,9 +402,18 @@ impl Layer {
         self.inked.set(ink[2] > 0 && ink[3] > 0);
         // A mapped popup over a game changes how it renders, so it stays
         // mapped only while it has something to show: open, or HUD ink.
-        if let Some(top) = self.top.borrow().as_ref() {
+        // `show` raises an override-redirect window; `place` is not called for
+        // this, so the hidden-to-shown edge restacks under the last `under`.
+        let top = self.top.borrow().clone();
+        if let Some(top) = top {
             if self.front.get() && (self.open.get() || self.inked.get() || !self.sized.get()) {
+                let rising = !top.is_visible();
                 top.show();
+                if rising {
+                    if let Some(restack) = self.on_show.get() {
+                        restack(&top, self.under.get());
+                    }
+                }
             } else {
                 top.hide();
             }
